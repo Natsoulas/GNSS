@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+  end-to-end:
+    runs-on: ubuntu-24.04
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GNSS-SDR
+        run: sudo apt-get update && sudo apt-get install -y gnss-sdr
+      - name: Build
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+      - name: Generate and decode with GNSS-SDR
+        run: DURATION=60 verify/run_gnss_sdr.sh build "$RUNNER_TEMP/verify"
+      - name: Show receiver log on failure
+        if: failure()
+        run: tail -100 "$RUNNER_TEMP/verify/gnss-sdr.log" || true
