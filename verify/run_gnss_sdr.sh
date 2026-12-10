@@ -27,7 +27,7 @@ run_case() {
     2> "$dir/homesim-gen.log"
   cp "$ROOT/verify/gnss-sdr_gps_l1_ibyte.conf" "$dir/"
   (cd "$dir" && gnss-sdr --config_file=gnss-sdr_gps_l1_ibyte.conf > gnss-sdr.log 2>&1) || true
-  python3 "$ROOT/verify/check_fix.py" "$dir" --truth "$dir/truth_rx.csv"
+  python3 "$ROOT/tools/homesim_score.py" --truth "$dir/truth" --log "$dir/pvt.nmea" --csv "$dir/errors.csv"
   rm -f "$dir/sim.bin"
 }
 

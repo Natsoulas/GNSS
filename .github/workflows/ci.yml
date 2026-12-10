@@ -18,6 +18,8 @@ jobs:
         run: cmake --build build -j
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
+      - name: Scoring tool tests
+        run: python3 -m unittest discover tools
       - name: Build and test without libiio
         run: |
           cmake -S . -B build-noiio -DCMAKE_BUILD_TYPE=Release -DHOMESIM_WITH_IIO=OFF

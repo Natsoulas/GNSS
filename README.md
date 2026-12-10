@@ -161,6 +161,19 @@ The port only listens on 127.0.0.1. Commands take effect at the next 10 ms block
 signal. In real-time mode the generator runs up to about 0.25 s ahead of the output, so that's
 the latency you'll see.
 
+## Score a receiver against the truth
+
+`tools/homesim_score.py` lines up a receiver's log with the `--truth` files. It accepts u-blox
+UBX (NAV-PVT, plus NAV-SAT for C/N0) or NMEA (GGA). It reports mean, RMS and 95% position error,
+velocity error, time to first fix, and, for UBX, the reported C/N0 against the simulated C/N0.
+The C/N0 comparison is how you calibrate the RF power level on the bench.
+
+```bash
+./build/homesim-gen --scenario scenarios/static.ini --truth run1 --pluto --cabled ...
+cat /dev/ttyACM0 > receiver.ubx          # in another terminal, while it runs
+python3 tools/homesim_score.py --truth run1 --log receiver.ubx --csv errors.csv
+```
+
 ## Verify with a software receiver
 
 On Ubuntu 24.04, run `sudo apt install gnss-sdr` once. Then:
