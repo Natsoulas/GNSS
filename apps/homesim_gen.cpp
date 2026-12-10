@@ -14,6 +14,7 @@
 
 #include "homesim/constants.hpp"
 #include "homesim/synthesizer.hpp"
+#include "homesim/trajectory.hpp"
 
 using namespace homesim;
 
@@ -24,6 +25,11 @@ void usage() {
                "Usage: homesim-gen -e <rinex_nav> -l <lat,lon,height> [options]\n"
                "  -e FILE      RINEX 2/3 GPS navigation file (broadcast ephemeris)\n"
                "  -l LAT,LON,H receiver position, degrees and meters (WGS-84)\n"
+               "  --traj FILE  receiver trajectory CSV (header t,lat,lon,height or t,x,y,z)\n"
+               "  --circle R,V drive a horizontal circle of radius R m at V m/s around -l\n"
+               "  --clock-bias S     receiver clock offset at start, seconds (default 0)\n"
+               "  --clock-drift PPM  receiver clock frequency error, ppm (default 0)\n"
+               "  --truth PREFIX     write PREFIX_rx.csv and PREFIX_obs.csv (truth, 10 Hz)\n"
                "  -t TIME      start time as GPS time, YYYY/MM/DD,hh:mm:ss (default: first toe)\n"
                "  -d SECONDS   duration (default 60)\n"
                "  -s RATE      sample rate in Hz (default 2.6e6)\n"
@@ -45,7 +51,11 @@ bool parse_triplet(const char* s, double* a, double* b, double* c) {
 int main(int argc, char** argv) {
   std::string rinex, out_path = "sim.bin", format = "sc8", time_str;
   ScenarioConfig cfg;
+  Llh receiver;
   bool have_pos = false;
+  std::string traj_path, truth_prefix;
+  double circle_r = 0, circle_v = 0;
+  bool circle = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> const char* {
@@ -66,6 +76,17 @@ int main(int argc, char** argv) {
       cfg.cn0_zenith_dbhz = std::atof(next());
       cfg.cn0_horizon_dbhz = cfg.cn0_zenith_dbhz - 8.0;
     } else if (a == "--seed") cfg.seed = std::strtoull(next(), nullptr, 10);
+    else if (a == "--traj") traj_path = next();
+    else if (a == "--truth") truth_prefix = next();
+    else if (a == "--clock-bias") cfg.rx_clock_bias = std::atof(next());
+    else if (a == "--clock-drift") cfg.rx_clock_drift = std::atof(next()) * 1e-6;
+    else if (a == "--circle") {
+      if (std::sscanf(next(), "%lf,%lf", &circle_r, &circle_v) != 2) {
+        std::fprintf(stderr, "bad --circle value\n");
+        return 2;
+      }
+      circle = true;
+    }
     else if (a == "--no-iono") cfg.iono = false;
     else if (a == "--no-tropo") cfg.tropo = false;
     else if (a == "--no-noise") cfg.noise = false;
@@ -79,7 +100,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "bad -l value\n");
         return 2;
       }
-      cfg.receiver = {lat * kDegToRad, lon * kDegToRad, h};
+      receiver = {lat * kDegToRad, lon * kDegToRad, h};
       have_pos = true;
     } else if (a == "-h" || a == "--help") {
       usage();
@@ -90,13 +111,26 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (rinex.empty() || !have_pos) {
+  if (rinex.empty() || (!have_pos && traj_path.empty()) || (circle && !have_pos)) {
     usage();
     return 2;
   }
   if (format != "sc8" && format != "sc16" && format != "fc32") {
     std::fprintf(stderr, "unknown format %s\n", format.c_str());
     return 2;
+  }
+
+  if (!traj_path.empty()) {
+    std::string terr;
+    cfg.trajectory = load_trajectory_csv(traj_path, &terr);
+    if (!cfg.trajectory) {
+      std::fprintf(stderr, "error: %s\n", terr.c_str());
+      return 1;
+    }
+  } else if (circle) {
+    cfg.trajectory = std::make_shared<CircleTrajectory>(receiver, circle_r, circle_v);
+  } else {
+    cfg.trajectory = std::make_shared<StaticTrajectory>(receiver);
   }
 
   NavData nav;
@@ -120,16 +154,44 @@ int main(int argc, char** argv) {
 
   Synthesizer synth(cfg, nav);
   std::fprintf(stderr, "Start %s, %zu satellites in view:\n", cfg.start.to_string().c_str(),
-               synth.channels().size());
+               synth.current().sats.size());
   std::fprintf(stderr, "  PRN   az(deg)  el(deg)  pseudorange(m)  doppler(Hz)  C/N0  iono(m) tropo(m)\n");
-  for (const auto& c : synth.channels()) {
+  for (const auto& c : synth.current().sats) {
     std::fprintf(stderr, "  %3d  %7.1f  %7.1f  %14.3f  %11.1f  %4.1f  %6.2f  %6.2f\n", c.prn,
                  c.obs.az_deg, c.obs.el_deg, c.obs.pseudorange, c.doppler_hz, c.cn0_dbhz,
                  c.obs.iono_m, c.obs.tropo_m);
   }
-  if (synth.channels().empty()) {
+  if (synth.current().sats.empty()) {
     std::fprintf(stderr, "error: no satellites in view (check time vs. ephemeris file)\n");
     return 1;
+  }
+
+  std::unique_ptr<FILE, int (*)(FILE*)> rx_csv(nullptr, std::fclose), obs_csv(nullptr, std::fclose);
+  if (!truth_prefix.empty()) {
+    rx_csv.reset(std::fopen((truth_prefix + "_rx.csv").c_str(), "w"));
+    obs_csv.reset(std::fopen((truth_prefix + "_obs.csv").c_str(), "w"));
+    if (!rx_csv || !obs_csv) {
+      std::fprintf(stderr, "error: cannot write truth files with prefix %s\n", truth_prefix.c_str());
+      return 1;
+    }
+    std::fprintf(rx_csv.get(), "rx_time,gps_week,gps_sow,x,y,z,vx,vy,vz,lat,lon,height,clock_bias\n");
+    std::fprintf(obs_csv.get(),
+                 "rx_time,gps_week,gps_sow,prn,iode,az,el,range,pseudorange,carrier_range,doppler,cn0,"
+                 "sat_clock_bias,iono,tropo\n");
+    synth.set_truth_callback(0.1, [&](const TruthEpoch& e) {
+      const Llh l = ecef_to_llh(e.rx_pos);
+      std::fprintf(rx_csv.get(), "%.3f,%d,%.9f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.9f,%.9f,%.4f,%.12e\n",
+                   e.rx_time, e.gps_time.week, e.gps_time.sow, e.rx_pos[0], e.rx_pos[1], e.rx_pos[2],
+                   e.rx_vel[0], e.rx_vel[1], e.rx_vel[2], l.lat * kRadToDeg, l.lon * kRadToDeg,
+                   l.height, e.rx_clock_bias);
+      for (const auto& s : e.sats) {
+        std::fprintf(obs_csv.get(),
+                     "%.3f,%d,%.9f,%d,%d,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.2f,%.12e,%.4f,%.4f\n",
+                     e.rx_time, e.gps_time.week, e.gps_time.sow, s.prn, s.iode, s.obs.az_deg,
+                     s.obs.el_deg, s.obs.geometric_range, s.obs.pseudorange, s.obs.carrier_range,
+                     s.doppler_hz, s.cn0_dbhz, s.obs.sat_clock_bias, s.obs.iono_m, s.obs.tropo_m);
+      }
+    });
   }
 
   std::unique_ptr<FILE, int (*)(FILE*)> fp(std::fopen(out_path.c_str(), "wb"), std::fclose);

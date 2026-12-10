@@ -30,4 +30,4 @@ jobs:
         run: DURATION=60 verify/run_gnss_sdr.sh build "$RUNNER_TEMP/verify"
       - name: Show receiver log on failure
         if: failure()
-        run: tail -100 "$RUNNER_TEMP/verify/gnss-sdr.log" || true
+        run: tail -n 60 "$RUNNER_TEMP"/verify/*/gnss-sdr.log || true

@@ -62,6 +62,28 @@ turn off iono, tropo or noise).
 navigation file works. Daily `brdc` files are published by IGS data centers such as NASA CDDIS
 (free account needed).
 
+### Motion, receiver clock and truth output
+
+```bash
+# Drive a 200 m circle at 20 m/s around the -l point, with a receiver clock that starts
+# 0.5 ms ahead and runs 0.5 ppm fast, and write the truth at 10 Hz.
+./build/homesim-gen -e data/brdc0010.22n -t 2022/01/01,11:30:00 -l 37.4275,-122.1697,30 \
+    --circle 200,20 --clock-bias 0.0005 --clock-drift 0.5 --truth run1 -d 90 -o sim.bin
+```
+
+- `--traj FILE` loads any trajectory from a CSV file with a `t,lat,lon,height` header (degrees
+  and meters) or a `t,x,y,z` header (ECEF meters), where `t` is seconds from the start. Points
+  are joined with a smooth spline, so the Doppler has no steps. 10 to 100 Hz input is plenty.
+- `--clock-bias` and `--clock-drift` model the receiver's clock error. Drift is also how you'll
+  emulate an SDR's oscillator error in step 2.
+- `--truth PREFIX` writes `PREFIX_rx.csv` (receiver position, velocity and clock) and
+  `PREFIX_obs.csv` (per satellite: az/el, range, pseudorange, carrier range, Doppler, C/N0, IODE,
+  and iono/tropo delays). Use these to score your own receiver's output.
+
+Satellites rise and set during long runs: visibility and power are re-evaluated every second.
+Each satellite also hands over to the next broadcast ephemeris at a 30 s frame boundary, just
+like the real ones do.
+
 ## Verify with a software receiver
 
 On Ubuntu 24.04, run `sudo apt install gnss-sdr` once. Then:
@@ -70,12 +92,18 @@ On Ubuntu 24.04, run `sudo apt install gnss-sdr` once. Then:
 verify/run_gnss_sdr.sh build /tmp/homesim-verify
 ```
 
-The script generates a scenario, runs GNSS-SDR on it, and compares the NMEA fixes with the
-simulated truth. Here's an example result:
+The script runs two scenarios through GNSS-SDR and compares the NMEA fixes with the simulated
+truth. The first is a static receiver. The second drives a 200 m circle at 20 m/s with clock
+offset and drift. Here's an example result from 60 s runs:
 
 ```
-408 fixes. Mean error: north -0.27 m, east +0.18 m, up -0.80 m
-Mean horizontal error 0.32 m, horizontal RMS 2.64 m
+== static
+115 fixes. Mean error: north +0.10 m, east +0.77 m, up -2.81 m
+Mean horizontal error 0.78 m, horizontal RMS 3.98 m
+PASS
+== moving
+116 fixes. Mean error: north -0.62 m, east -0.15 m, up -0.04 m
+Mean horizontal error 0.64 m, horizontal RMS 5.16 m
 PASS
 ```
 
@@ -87,6 +115,7 @@ PASS
 | Ephemeris | `src/ephemeris.cpp` | RINEX 2/3 parser, Keplerian orbit and satellite clock (IS-GPS-200 Table 20-IV) |
 | Atmosphere | `src/atmosphere.cpp` | Klobuchar ionosphere from broadcast coefficients and a Saastamoinen troposphere |
 | Nav message | `src/nav_message.cpp` | LNAV subframes 1 to 5 with TLM/HOW, scaled fields and (32,26) Hamming parity |
+| Trajectories | `src/trajectory.cpp` | Static, circle and CSV (Catmull-Rom spline) receiver motion |
 | Synthesis | `src/synthesizer.cpp` | Signal travel time with the Sagnac correction, code and carrier phase, data bits, C/N0-scaled amplitude, and AWGN |
 
 For each satellite, the receiver at GPS time `t` sees the signal that the satellite sent at its
@@ -98,11 +127,10 @@ recomputed every 10 ms and interpolated linearly in between.
 
 ### Current simplifications
 
-- The receiver is static. Trajectories come in step 3.
-- Each satellite uses one ephemeris for the whole run, so keep runs under about 2 hours.
 - Subframes 4 and 5 always carry page 18 (iono/UTC) and page 25 (almanac health). There's no
   full almanac yet.
-- The simulated receiver clock runs exactly on GPS time.
+- Ephemeris handover picks the set with the nearest toe. Real satellites switch on their own
+  upload schedule.
 
 ## License
 

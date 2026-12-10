@@ -188,14 +188,14 @@ TEST(synthesized_signal_correlates_at_predicted_code_phase) {
   const NavData& nav = sample_nav();
   ScenarioConfig cfg;
   parse_gps_time("2022/01/01,11:30:00", &cfg.start);
-  cfg.receiver = {37.4275 * kDegToRad, -122.1697 * kDegToRad, 30.0};
+  cfg.trajectory = std::make_shared<StaticTrajectory>(Llh{37.4275 * kDegToRad, -122.1697 * kDegToRad, 30.0});
   cfg.sample_rate = 4.092e6;
   cfg.duration = 0.004;
   cfg.noise = false;
   Synthesizer synth(cfg, nav);
-  CHECK(!synth.channels().empty());
-  if (synth.channels().empty()) return;
-  const auto& info = synth.channels().front();
+  CHECK(!synth.current().sats.empty());
+  if (synth.current().sats.empty()) return;
+  const auto info = synth.current().sats.front();
 
   std::vector<float> iq(2 * 16368);
   CHECK(synth.generate(iq.data(), 16368) == 16368);
