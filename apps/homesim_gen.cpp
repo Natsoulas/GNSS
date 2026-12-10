@@ -25,6 +25,8 @@
 #include <vector>
 
 #include "homesim/constants.hpp"
+#include "homesim/control_server.hpp"
+#include "homesim/scenario_file.hpp"
 #include "homesim/sink.hpp"
 #include "homesim/synthesizer.hpp"
 #include "homesim/trajectory.hpp"
@@ -36,7 +38,10 @@ namespace {
 void usage() {
   std::fprintf(stderr,
       "Usage: homesim-gen -e <rinex_nav> (-l <lat,lon,height> | --traj FILE) [options]\n"
+      "       homesim-gen --scenario FILE.ini [options that override the file]\n"
       "Scenario:\n"
+      "  --scenario FILE    load settings and timed events from an INI scenario file\n"
+      "  --control PORT     accept live commands on 127.0.0.1:PORT (e.g. nc localhost 4600)\n"
       "  -e FILE      RINEX 2/3 GPS navigation file (broadcast ephemeris)\n"
       "  -l LAT,LON,H receiver position, degrees and meters (WGS-84)\n"
       "  --traj FILE  receiver trajectory CSV (header t,lat,lon,height or t,x,y,z)\n"
@@ -118,7 +123,34 @@ struct ChunkQueue {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc_in, char** argv_in) {
+  // Expand --scenario files in place so later flags override the file's settings.
+  std::vector<std::string> args{argv_in[0]};
+  std::vector<std::pair<double, Command>> events;
+  for (int i = 1; i < argc_in; ++i) {
+    if (std::strcmp(argv_in[i], "--scenario") == 0) {
+      if (i + 1 >= argc_in) {
+        usage();
+        return 2;
+      }
+      ScenarioFile sf;
+      std::string serr;
+      if (!load_scenario_file(argv_in[++i], &sf, &serr)) {
+        std::fprintf(stderr, "error: %s\n", serr.c_str());
+        return 2;
+      }
+      args.insert(args.end(), sf.args.begin(), sf.args.end());
+      events.insert(events.end(), sf.events.begin(), sf.events.end());
+    } else {
+      args.push_back(argv_in[i]);
+    }
+  }
+  std::vector<char*> argv_vec;
+  for (auto& a : args) argv_vec.push_back(a.data());
+  const int argc = static_cast<int>(argv_vec.size());
+  char** argv = argv_vec.data();
+  int control_port = -1;
+
   std::string rinex, out_path = "sim.bin", format = "sc8", time_str;
   ScenarioConfig cfg;
   cfg.threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
@@ -164,6 +196,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-tropo") cfg.tropo = false;
     else if (a == "--no-noise") { cfg.noise = false; noise_set = true; }
     else if (a == "--realtime") realtime = true;
+    else if (a == "--control") control_port = std::atoi(next());
     else if (a == "--threads") cfg.threads = std::max(1, std::atoi(next()));
     else if (a == "--pluto") {
       use_pluto = true;
@@ -331,6 +364,17 @@ int main(int argc, char** argv) {
                      s.doppler_hz, s.cn0_dbhz, s.obs.sat_clock_bias, s.obs.iono_m, s.obs.tropo_m);
       }
     });
+  }
+
+  for (const auto& ev : events) synth.schedule(ev.first, ev.second);
+  if (!events.empty()) std::fprintf(stderr, "Scheduled %zu scenario events\n", events.size());
+  ControlServer control(synth);
+  if (control_port >= 0) {
+    if (!control.start(control_port, &err)) {
+      std::fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "Control port listening on 127.0.0.1:%d\n", control.port());
   }
 
   // Generator thread -> bounded queue -> writer (this thread).

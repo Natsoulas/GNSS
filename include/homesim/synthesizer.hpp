@@ -2,10 +2,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <memory>
 #include <vector>
 
 #include "homesim/ca_code.hpp"
+#include "homesim/commands.hpp"
+#include "homesim/constants.hpp"
 #include "homesim/coords.hpp"
 #include "homesim/ephemeris.hpp"
 #include "homesim/nav_message.hpp"
@@ -70,8 +73,15 @@ class Synthesizer {
  public:
   Synthesizer(const ScenarioConfig& cfg, const NavData& nav);
 
-  // Satellites currently being simulated, with their state at the last update.
+  // Satellites currently being simulated, with their state at the last update. Only call
+  // from the thread that runs generate(); other threads should use snapshot().
   const TruthEpoch& current() const { return current_; }
+  TruthEpoch snapshot() const;
+
+  // Thread-safe: queues a command to apply at the next 10 ms block boundary.
+  void submit(const Command& cmd);
+  // Queues a command to apply once receiver time reaches `rx_time` (call before generating).
+  void schedule(double rx_time, const Command& cmd);
 
   // Called at each block start whose receiver time crosses a multiple of `interval` seconds.
   void set_truth_callback(double interval, std::function<void(const TruthEpoch&)> cb);
@@ -110,8 +120,23 @@ class Synthesizer {
   void load_subframe(Channel& ch, long long subframe_index);
   void render(Channel& ch, float* out, size_t n);
 
+  struct SatOverride {
+    bool enabled = true;
+    double power_db = 0;
+    double offset_m = 0;
+    double rate_mps = 0;
+    double t_ref = 0;  // receiver time at which offset_m applies
+  };
+  void apply(const Command& cmd, double rx_time);
+  double range_offset(int prn, double rx_time) const;
+
   ScenarioConfig cfg_;
   const NavData& nav_;
+  std::array<SatOverride, kMaxGpsPrn + 1> ovr_{};
+  mutable std::mutex mutex_;              // guards pending_ and snapshot_
+  std::vector<Command> pending_;
+  std::vector<std::pair<double, Command>> scheduled_;  // sorted by time
+  TruthEpoch snapshot_;
   int week0_ = 0;
   std::vector<Channel> ch_;
   TruthEpoch current_;

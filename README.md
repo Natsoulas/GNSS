@@ -96,6 +96,44 @@ like the real ones do.
   first.
 - `-t now` starts at the current GPS time, which you'd use with today's ephemeris for live runs.
 
+## Scenario files and live control
+
+Scenario files are INI files whose keys mirror the command-line flags. They can also carry
+timed events. Anything you pass on the command line after `--scenario` overrides the file.
+
+```bash
+./build/homesim-gen --scenario scenarios/drive-circle.ini
+./build/homesim-gen --scenario scenarios/static.ini -d 30 -o short.bin   # override
+```
+
+`scenarios/` has three examples: a static receiver, the circle drive, and a satellite fault.
+In the fault example, one satellite's pseudorange ramps off at 5 m/s, then it drops out while
+the others fade, and then it recovers. GNSS-SDR decodes it like this:
+
+```
+t= 50- 60 s: mean 3D err    4.0 m      normal
+t= 70- 80 s: mean 3D err   13.0 m      PRN 10 drifting; receiver stops reporting fixes at ~77 s
+t=110-120 s: mean 3D err    8.1 m      PRN 10 gone, others 3 dB weaker; fixes resume
+t=170-180 s: mean 3D err    4.7 m      recovered
+```
+
+The same commands work live over a local TCP port:
+
+```bash
+./build/homesim-gen --scenario scenarios/static.ini --realtime --control 4600 &
+nc localhost 4600
+power 10 -6          # PRN 10 6 dB weaker (relative to the elevation model)
+offset 23 50 2       # PRN 23 pseudorange +50 m, growing at 2 m/s
+disable 18           # PRN 18 off
+enable all
+status               # satellites, az/el, pseudorange, Doppler, C/N0
+help
+```
+
+The port only listens on 127.0.0.1. Commands take effect at the next 10 ms block of *generated*
+signal. In real-time mode the generator runs up to about 0.25 s ahead of the output, so that's
+the latency you'll see.
+
 ## Verify with a software receiver
 
 On Ubuntu 24.04, run `sudo apt install gnss-sdr` once. Then:
@@ -104,9 +142,9 @@ On Ubuntu 24.04, run `sudo apt install gnss-sdr` once. Then:
 verify/run_gnss_sdr.sh build /tmp/homesim-verify
 ```
 
-The script runs two scenarios through GNSS-SDR and compares the NMEA fixes with the simulated
+The script runs three scenarios through GNSS-SDR and compares the NMEA fixes with the simulated
 truth. The first is a static receiver. The second drives a 200 m circle at 20 m/s with clock
-offset and drift. Here's an example result from 60 s runs:
+offset and drift. The third loads that same drive from `scenarios/drive-circle.ini`. Here's an example result from 60 s runs:
 
 ```
 == static
@@ -129,6 +167,7 @@ PASS
 | Nav message | `src/nav_message.cpp` | LNAV subframes 1 to 5 with TLM/HOW, scaled fields and (32,26) Hamming parity |
 | Trajectories | `src/trajectory.cpp` | Static, circle and CSV (Catmull-Rom spline) receiver motion |
 | Output | `src/sink.cpp`, `src/pluto_sink.cpp` | File/stdout writers and the libiio ADALM-Pluto transmitter |
+| Scenarios | `src/scenario_file.cpp`, `src/commands.cpp`, `src/control_server.cpp` | INI scenarios, timed events, live TCP control |
 | Synthesis | `src/synthesizer.cpp` | Signal travel time with the Sagnac correction, code and carrier phase, data bits, C/N0-scaled amplitude, and AWGN |
 
 For each satellite, the receiver at GPS time `t` sees the signal that the satellite sent at its

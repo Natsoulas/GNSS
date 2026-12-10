@@ -22,6 +22,9 @@ add_library(homesim
   src/trajectory.cpp
   src/sink.cpp
   src/pluto_sink.cpp
+  src/commands.cpp
+  src/scenario_file.cpp
+  src/control_server.cpp
 )
 target_include_directories(homesim PUBLIC include)
 find_package(Threads REQUIRED)
@@ -46,7 +49,7 @@ add_executable(homesim-gen apps/homesim_gen.cpp)
 target_link_libraries(homesim-gen PRIVATE homesim)
 
 enable_testing()
-add_executable(homesim-tests tests/test_main.cpp tests/test_core.cpp tests/test_trajectory.cpp tests/test_sink.cpp)
+add_executable(homesim-tests tests/test_main.cpp tests/test_core.cpp tests/test_trajectory.cpp tests/test_sink.cpp tests/test_control.cpp)
 target_link_libraries(homesim-tests PRIVATE homesim)
 target_compile_definitions(homesim-tests PRIVATE HOMESIM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 add_test(NAME homesim-tests COMMAND homesim-tests)

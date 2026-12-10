@@ -74,6 +74,7 @@ Synthesizer::Synthesizer(const ScenarioConfig& cfg, const NavData& nav)
     ch.doppler = -(o1.carrier_range - ch.obs.carrier_range) / kL1Wavelength;
     current_.sats.push_back({ch.prn, ch.obs, ch.doppler, ch.cn0, static_cast<int>(ch.eph->iode)});
   }
+  snapshot_ = current_;
 }
 
 void Synthesizer::set_truth_callback(double interval, std::function<void(const TruthEpoch&)> cb) {
@@ -94,16 +95,65 @@ Observation Synthesizer::observe_at(const Ephemeris& eph, double rx_time) const 
   const double t_true_rel = rx_time - rx_clock(rx_time);
   Observation o = observe(eph, nav_.iono_utc, cfg_.trajectory->position(t_true_rel),
                           cfg_.start + t_true_rel, cfg_.iono, cfg_.tropo);
-  const double clk = kSpeedOfLight * rx_clock(rx_time);
+  const double clk = kSpeedOfLight * rx_clock(rx_time) + range_offset(eph.prn, rx_time);
   o.pseudorange += clk;
   o.carrier_range += clk;
   return o;
 }
 
+double Synthesizer::range_offset(int prn, double rx_time) const {
+  const SatOverride& o = ovr_[prn];
+  return o.offset_m + o.rate_mps * (rx_time - o.t_ref);
+}
+
+TruthEpoch Synthesizer::snapshot() const {
+  std::lock_guard<std::mutex> lk(mutex_);
+  return snapshot_;
+}
+
+void Synthesizer::submit(const Command& cmd) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  pending_.push_back(cmd);
+}
+
+void Synthesizer::schedule(double rx_time, const Command& cmd) {
+  auto it = std::upper_bound(scheduled_.begin(), scheduled_.end(), rx_time,
+                             [](double t, const std::pair<double, Command>& e) { return t < e.first; });
+  scheduled_.insert(it, {rx_time, cmd});
+}
+
+void Synthesizer::apply(const Command& cmd, double rx_time) {
+  const int lo = cmd.prn == 0 ? 1 : cmd.prn;
+  const int hi = cmd.prn == 0 ? kMaxGpsPrn : cmd.prn;
+  for (int prn = lo; prn <= hi; ++prn) {
+    SatOverride& o = ovr_[prn];
+    switch (cmd.type) {
+      case Command::Type::kPower: o.power_db = cmd.value; break;
+      case Command::Type::kEnable: o.enabled = true; break;
+      case Command::Type::kDisable: o.enabled = false; break;
+      case Command::Type::kOffset:
+        o.offset_m = cmd.value;
+        o.rate_mps = cmd.rate;
+        o.t_ref = rx_time;
+        break;
+      default: break;
+    }
+  }
+  if (cmd.type == Command::Type::kDisable) {
+    ch_.erase(std::remove_if(ch_.begin(), ch_.end(), [&](const Channel& c) { return !ovr_[c.prn].enabled; }),
+              ch_.end());
+  } else if (cmd.type == Command::Type::kEnable) {
+    update_channels(rx_time);
+  } else if (cmd.type == Command::Type::kPower) {
+    for (auto& ch : ch_) set_power(ch, ch.obs.el_deg);
+  }
+}
+
 void Synthesizer::set_power(Channel& ch, double el_deg) {
   const double n0 = 2.0 * cfg_.noise_sigma * cfg_.noise_sigma / cfg_.sample_rate;
   const double frac = std::clamp(el_deg / 90.0, 0.0, 1.0);
-  ch.cn0 = cfg_.cn0_horizon_dbhz + (cfg_.cn0_zenith_dbhz - cfg_.cn0_horizon_dbhz) * frac;
+  ch.cn0 = cfg_.cn0_horizon_dbhz + (cfg_.cn0_zenith_dbhz - cfg_.cn0_horizon_dbhz) * frac +
+           ovr_[ch.prn].power_db;
   ch.amplitude = std::sqrt(std::pow(10.0, ch.cn0 / 10.0) * n0);
 }
 
@@ -130,6 +180,7 @@ void Synthesizer::update_channels(double rx_time) {
     if (!cfg_.only_prns.empty() &&
         std::find(cfg_.only_prns.begin(), cfg_.only_prns.end(), prn) == cfg_.only_prns.end())
       continue;
+    if (!ovr_[prn].enabled) continue;
     if (std::any_of(ch_.begin(), ch_.end(), [&](const Channel& c) { return c.prn == prn; })) continue;
     const Ephemeris* eph = select_ephemeris(nav_, prn, t);
     if (!eph) continue;
@@ -165,6 +216,19 @@ void Synthesizer::start_block() {
   const double r0 = static_cast<double>(n0) / cfg_.sample_rate;
   const double r1 = static_cast<double>(n1) / cfg_.sample_rate;
   const double T = r1 - r0;
+
+  {
+    std::vector<Command> cmds;
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      cmds.swap(pending_);
+    }
+    while (!scheduled_.empty() && scheduled_.front().first <= r0 + 1e-9) {
+      cmds.push_back(scheduled_.front().second);
+      scheduled_.erase(scheduled_.begin());
+    }
+    for (const auto& c : cmds) apply(c, r0);
+  }
 
   if (r0 >= next_channel_update_) {
     update_channels(r0);
@@ -216,6 +280,11 @@ void Synthesizer::start_block() {
   current_.sats.clear();
   for (const auto& ch : ch_)
     current_.sats.push_back({ch.prn, ch.obs, ch.doppler, ch.cn0, static_cast<int>(ch.eph->iode)});
+
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    snapshot_ = current_;
+  }
 
   if (truth_cb_ && r0 + 1e-9 >= next_truth_) {
     truth_cb_(current_);
