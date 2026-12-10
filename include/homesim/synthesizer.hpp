@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <random>
 #include <vector>
 
 #include "homesim/ca_code.hpp"
@@ -32,6 +31,7 @@ struct ScenarioConfig {
   std::vector<int> only_prns;                   // if non-empty, simulate only these PRNs
   int max_channels = 12;
   double channel_update_interval = 1.0;         // s between visibility/power updates
+  int threads = 1;                              // worker threads for signal rendering
 };
 
 // Per-satellite geometry and observables at one instant (the "truth").
@@ -108,6 +108,7 @@ class Synthesizer {
   void set_power(Channel& ch, double el_deg);
   void start_block();
   void load_subframe(Channel& ch, long long subframe_index);
+  void render(Channel& ch, float* out, size_t n);
 
   ScenarioConfig cfg_;
   const NavData& nav_;
@@ -122,9 +123,9 @@ class Synthesizer {
   double truth_interval_ = 0;
   double next_truth_ = 0;
   std::function<void(const TruthEpoch&)> truth_cb_;
-  std::mt19937_64 rng_;
-  std::normal_distribution<float> gauss_{0.0f, 1.0f};
+  uint64_t rng_state_;
   std::vector<float> sin_lut_;
+  std::vector<std::vector<float>> scratch_;
 };
 
 }  // namespace homesim

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 #include "homesim/atmosphere.hpp"
 #include "homesim/constants.hpp"
@@ -52,7 +53,7 @@ Observation observe(const Ephemeris& eph, const IonoUtc& iono, const Vec3& rx,
 }
 
 Synthesizer::Synthesizer(const ScenarioConfig& cfg, const NavData& nav)
-    : cfg_(cfg), nav_(nav), rng_(cfg.seed) {
+    : cfg_(cfg), nav_(nav), rng_state_(cfg.seed * 0x9E3779B97F4A7C15ULL + 1) {
   week0_ = cfg_.start.week;
   total_samples_ = static_cast<uint64_t>(std::llround(cfg_.duration * cfg_.sample_rate));
   block_len_ = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(cfg_.sample_rate * 0.01)));
@@ -226,6 +227,33 @@ void Synthesizer::start_block() {
   }
 }
 
+void Synthesizer::render(Channel& ch, float* out, size_t todo) {
+  long long sfi = floor_div(ch.ms_count, 6000);
+  if (sfi != ch.subframe_index) load_subframe(ch, sfi);
+  int bit = ch.bits[static_cast<size_t>((ch.ms_count - sfi * 6000) / 20)];
+  double cp = ch.code_phase, ph = ch.carr_phase;
+  const double cstep = ch.code_step, pstep = ch.carr_step;
+  const float amp = static_cast<float>(ch.amplitude);
+  for (size_t i = 0; i < todo; ++i) {
+    const float v = amp * static_cast<float>(bit * ch.code[static_cast<int>(cp)]);
+    const int idx = static_cast<int>(ph * kLutSize) & (kLutSize - 1);
+    out[2 * i] += v * sin_lut_[(idx + kLutSize / 4) & (kLutSize - 1)];  // cos
+    out[2 * i + 1] += v * sin_lut_[idx];
+    cp += cstep;
+    if (cp >= kCaCodeLength) {
+      cp -= kCaCodeLength;
+      ++ch.ms_count;
+      sfi = floor_div(ch.ms_count, 6000);
+      if (sfi != ch.subframe_index) load_subframe(ch, sfi);
+      bit = ch.bits[static_cast<size_t>((ch.ms_count - sfi * 6000) / 20)];
+    }
+    ph += pstep;
+    ph -= std::floor(ph);
+  }
+  ch.code_phase = cp;
+  ch.carr_phase = ph;
+}
+
 size_t Synthesizer::generate(float* iq, size_t n) {
   size_t written = 0;
   const float sigma = static_cast<float>(cfg_.noise_sigma);
@@ -234,35 +262,45 @@ size_t Synthesizer::generate(float* iq, size_t n) {
     const size_t todo = static_cast<size_t>(std::min<uint64_t>(n - written, block_end_ - sample_index_));
     float* out = iq + 2 * written;
     if (cfg_.noise) {
-      for (size_t i = 0; i < 2 * todo; ++i) out[i] = sigma * gauss_(rng_);
+      // Box-Muller on a xorshift64* stream: one (I,Q) pair per uniform pair.
+      for (size_t i = 0; i < todo; ++i) {
+        rng_state_ ^= rng_state_ >> 12;
+        rng_state_ ^= rng_state_ << 25;
+        rng_state_ ^= rng_state_ >> 27;
+        const uint64_t r = rng_state_ * 0x2545F4914F6CDD1DULL;
+        const float u1 = (static_cast<float>(r >> 40) + 1.0f) * (1.0f / 16777217.0f);  // (0,1]
+        const float u2 = static_cast<float>((r >> 16) & 0xFFFFFF) * (1.0f / 16777216.0f);
+        const float mag = sigma * std::sqrt(-2.0f * std::log(u1));
+        const int idx = static_cast<int>(u2 * kLutSize) & (kLutSize - 1);
+        out[2 * i] = mag * sin_lut_[(idx + kLutSize / 4) & (kLutSize - 1)];
+        out[2 * i + 1] = mag * sin_lut_[idx];
+      }
     } else {
       std::fill(out, out + 2 * todo, 0.0f);
     }
-    for (auto& ch : ch_) {
-      long long sfi = floor_div(ch.ms_count, 6000);
-      if (sfi != ch.subframe_index) load_subframe(ch, sfi);
-      int bit = ch.bits[static_cast<size_t>((ch.ms_count - sfi * 6000) / 20)];
-      double cp = ch.code_phase, ph = ch.carr_phase;
-      const double cstep = ch.code_step, pstep = ch.carr_step;
-      const float amp = static_cast<float>(ch.amplitude);
-      for (size_t i = 0; i < todo; ++i) {
-        const float v = amp * static_cast<float>(bit * ch.code[static_cast<int>(cp)]);
-        const int idx = static_cast<int>(ph * kLutSize) & (kLutSize - 1);
-        out[2 * i] += v * sin_lut_[(idx + kLutSize / 4) & (kLutSize - 1)];  // cos
-        out[2 * i + 1] += v * sin_lut_[idx];
-        cp += cstep;
-        if (cp >= kCaCodeLength) {
-          cp -= kCaCodeLength;
-          ++ch.ms_count;
-          sfi = floor_div(ch.ms_count, 6000);
-          if (sfi != ch.subframe_index) load_subframe(ch, sfi);
-          bit = ch.bits[static_cast<size_t>((ch.ms_count - sfi * 6000) / 20)];
-        }
-        ph += pstep;
-        ph -= std::floor(ph);
+    const int nthreads = std::max(1, std::min<int>(cfg_.threads, static_cast<int>(ch_.size())));
+    if (nthreads == 1) {
+      for (auto& ch : ch_) render(ch, out, todo);
+    } else {
+      // Channels are split round-robin across threads; each thread renders into its own
+      // scratch buffer, which is then summed into the output.
+      if (scratch_.size() < static_cast<size_t>(nthreads)) scratch_.resize(nthreads);
+      std::vector<std::thread> workers;
+      for (int t = 0; t < nthreads; ++t) {
+        auto& buf = scratch_[t];
+        buf.assign(2 * todo, 0.0f);
+        auto job = [this, t, nthreads, &buf, todo]() {
+          for (size_t c = t; c < ch_.size(); c += nthreads) render(ch_[c], buf.data(), todo);
+        };
+        if (t == 0) continue;
+        workers.emplace_back(job);
       }
-      ch.code_phase = cp;
-      ch.carr_phase = ph;
+      for (size_t c = 0; c < ch_.size(); c += nthreads) render(ch_[c], scratch_[0].data(), todo);
+      for (auto& w : workers) w.join();
+      for (int t = 0; t < nthreads; ++t) {
+        const float* b = scratch_[t].data();
+        for (size_t i = 0; i < 2 * todo; ++i) out[i] += b[i];
+      }
     }
     sample_index_ += todo;
     written += todo;

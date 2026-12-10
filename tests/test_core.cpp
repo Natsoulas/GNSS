@@ -224,3 +224,22 @@ TEST(synthesized_signal_correlates_at_predicted_code_phase) {
   CHECK(peak > 10.0 * off);
   CHECK(half > 0.3 * peak && half < 0.7 * peak);
 }
+
+TEST(rinex3_mixed_file_reads_gps_records_only) {
+  NavData v3;
+  std::string err;
+  CHECK(read_rinex_nav(HOMESIM_DATA_DIR "/../tests/data/mixed_v3.rnx", &v3, &err));
+  CHECK(v3.ephemerides.size() == 1);
+  if (v3.ephemerides.size() != 1) return;
+  const Ephemeris& a = v3.ephemerides[0];
+  const Ephemeris& b = sample_nav().ephemerides.front();
+  CHECK(a.prn == 1);
+  CHECK_NEAR(a.toc - b.toc, 0.0, 1e-9);
+  CHECK_NEAR(a.af0, b.af0, 1e-15);
+  CHECK_NEAR(a.sqrt_a, b.sqrt_a, 1e-8);
+  CHECK_NEAR(a.omega_dot, b.omega_dot, 1e-20);
+  CHECK(a.toe.week == b.toe.week);
+  CHECK_NEAR(a.fit_interval, b.fit_interval, 1e-9);
+  CHECK(v3.iono_utc.valid_iono);
+  CHECK_NEAR(v3.iono_utc.beta[3], 1.114e6, 1.0);
+}

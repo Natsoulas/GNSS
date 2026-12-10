@@ -20,14 +20,33 @@ add_library(homesim
   src/nav_message.cpp
   src/synthesizer.cpp
   src/trajectory.cpp
+  src/sink.cpp
+  src/pluto_sink.cpp
 )
 target_include_directories(homesim PUBLIC include)
+find_package(Threads REQUIRED)
+target_link_libraries(homesim PUBLIC Threads::Threads)
+
+# Optional ADALM-Pluto support through libiio (e.g. `sudo apt install libiio-dev`).
+option(HOMESIM_WITH_IIO "Build the ADALM-Pluto sink if libiio is found" ON)
+if(HOMESIM_WITH_IIO)
+  find_path(IIO_INCLUDE_DIR iio.h)
+  find_library(IIO_LIBRARY iio)
+  if(IIO_INCLUDE_DIR AND IIO_LIBRARY)
+    message(STATUS "libiio found: ADALM-Pluto output enabled")
+    target_compile_definitions(homesim PRIVATE HOMESIM_WITH_IIO)
+    target_include_directories(homesim PRIVATE ${IIO_INCLUDE_DIR})
+    target_link_libraries(homesim PRIVATE ${IIO_LIBRARY})
+  else()
+    message(STATUS "libiio not found: building without ADALM-Pluto output")
+  endif()
+endif()
 
 add_executable(homesim-gen apps/homesim_gen.cpp)
 target_link_libraries(homesim-gen PRIVATE homesim)
 
 enable_testing()
-add_executable(homesim-tests tests/test_main.cpp tests/test_core.cpp tests/test_trajectory.cpp)
+add_executable(homesim-tests tests/test_main.cpp tests/test_core.cpp tests/test_trajectory.cpp tests/test_sink.cpp)
 target_link_libraries(homesim-tests PRIVATE homesim)
 target_compile_definitions(homesim-tests PRIVATE HOMESIM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 add_test(NAME homesim-tests COMMAND homesim-tests)

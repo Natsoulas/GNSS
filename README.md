@@ -4,9 +4,11 @@ A from-scratch GNSS signal simulator for home use: testing your own receivers an
 learning how GNSS signals are built, and doing research. It's in the same spirit as commercial
 RF constellation simulators, but built from free software and a cheap SDR.
 
-**Status: step 1 of 4.** The software-only GPS L1 C/A generator works. It writes a complex
-baseband IQ file that the open-source [GNSS-SDR](https://gnss-sdr.org) receiver decodes to a
-position fix within about 0.3 m (mean) of the simulated position.
+**Status:** The software-only GPS L1 C/A generator works, for static and moving receivers. The
+open-source [GNSS-SDR](https://gnss-sdr.org) receiver decodes its output to position fixes
+within about 1 m (mean) of the simulated truth. It can stream to an ADALM-Pluto for a cabled RF
+bench; see [docs/rf-bench.md](docs/rf-bench.md). That path compiles, but it hasn't been tested
+on hardware yet.
 
 ## Roadmap
 
@@ -38,7 +40,8 @@ SDR TX ── coax ── 30 dB atten ── 20 dB atten ── DC block ── 
 
 ## Build
 
-You need a C++17 compiler and CMake 3.16 or newer. There are no other dependencies.
+You need a C++17 compiler and CMake 3.16 or newer. libiio is optional
+(`sudo apt install libiio-dev`) and enables ADALM-Pluto output.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -84,6 +87,15 @@ Satellites rise and set during long runs: visibility and power are re-evaluated 
 Each satellite also hands over to the next broadcast ephemeris at a 30 s frame boundary, just
 like the real ones do.
 
+### Output options
+
+- `-o -` writes to stdout, and `--realtime` paces the output at the sample rate.
+- `--threads N` renders satellites in parallel. The default is the machine's hardware threads, up
+  to 8.
+- `--pluto [URI] --cabled` transmits on an ADALM-Pluto. Read [docs/rf-bench.md](docs/rf-bench.md)
+  first.
+- `-t now` starts at the current GPS time, which you'd use with today's ephemeris for live runs.
+
 ## Verify with a software receiver
 
 On Ubuntu 24.04, run `sudo apt install gnss-sdr` once. Then:
@@ -116,6 +128,7 @@ PASS
 | Atmosphere | `src/atmosphere.cpp` | Klobuchar ionosphere from broadcast coefficients and a Saastamoinen troposphere |
 | Nav message | `src/nav_message.cpp` | LNAV subframes 1 to 5 with TLM/HOW, scaled fields and (32,26) Hamming parity |
 | Trajectories | `src/trajectory.cpp` | Static, circle and CSV (Catmull-Rom spline) receiver motion |
+| Output | `src/sink.cpp`, `src/pluto_sink.cpp` | File/stdout writers and the libiio ADALM-Pluto transmitter |
 | Synthesis | `src/synthesizer.cpp` | Signal travel time with the Sagnac correction, code and carrier phase, data bits, C/N0-scaled amplitude, and AWGN |
 
 For each satellite, the receiver at GPS time `t` sees the signal that the satellite sent at its
