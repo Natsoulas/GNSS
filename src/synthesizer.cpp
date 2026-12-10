@@ -136,8 +136,27 @@ void Synthesizer::apply(const Command& cmd, double rx_time) {
         o.rate_mps = cmd.rate;
         o.t_ref = rx_time;
         break;
+      case Command::Type::kMultipath:
+        if (cmd.off) o.echoes.clear();
+        else if (o.echoes.size() < 4) o.echoes.push_back({cmd.value, cmd.rate, cmd.p3});
+        break;
       default: break;
     }
+  }
+  const double sigma2 = 2.0 * cfg_.noise_sigma * cfg_.noise_sigma;
+  if (cmd.type == Command::Type::kCw || cmd.type == Command::Type::kChirp) {
+    Interferer j;
+    j.chirp = cmd.type == Command::Type::kChirp;
+    j.center_hz = cmd.value;
+    j.bandwidth_hz = j.chirp ? cmd.rate : 0;
+    j.period_s = j.chirp ? cmd.p3 : 1;
+    j.amplitude = std::sqrt(std::pow(10.0, cmd.p4 / 10.0) * sigma2);
+    interferers_.push_back(j);
+  } else if (cmd.type == Command::Type::kInterferenceOff) {
+    interferers_.clear();
+  } else if (cmd.type == Command::Type::kMultipath) {
+    for (auto& ch : ch_)
+      if (cmd.prn == 0 || ch.prn == cmd.prn) rebuild_paths(ch);
   }
   if (cmd.type == Command::Type::kDisable) {
     ch_.erase(std::remove_if(ch_.begin(), ch_.end(), [&](const Channel& c) { return !ovr_[c.prn].enabled; }),
@@ -198,16 +217,65 @@ void Synthesizer::update_channels(double rx_time) {
     generate_ca_code(ch.prn, &code);
     for (int i = 0; i < 1023; ++i) ch.code[i] = code[i] ? -1 : 1;
     set_power(ch, c.el);
+    rebuild_paths(ch);
     ch_.push_back(std::move(ch));
   }
 }
 
-void Synthesizer::load_subframe(Channel& ch, long long subframe_index) {
+void Synthesizer::load_subframe(Channel& ch, Path& p, long long subframe_index) {
+  // Echoes usually sit in the same subframe as the direct path: reuse its bits when possible.
+  for (const auto& other : ch.paths) {
+    if (&other != &p && other.subframe_index == subframe_index) {
+      p.bits = other.bits;
+      p.subframe_index = subframe_index;
+      return;
+    }
+  }
   const GpsTime t = GpsTime{week0_, static_cast<double>(subframe_index) * 6.0}.normalized();
   const Subframe sf = ch.nav->subframe_at(t);
   for (int w = 0; w < 10; ++w)
-    for (int b = 0; b < 30; ++b) ch.bits[w * 30 + b] = ((sf[w] >> (29 - b)) & 1) ? -1 : 1;
-  ch.subframe_index = subframe_index;
+    for (int b = 0; b < 30; ++b) p.bits[w * 30 + b] = ((sf[w] >> (29 - b)) & 1) ? -1 : 1;
+  p.subframe_index = subframe_index;
+}
+
+void Synthesizer::rebuild_paths(Channel& ch) {
+  Path direct = ch.paths.empty() ? Path{} : ch.paths.front();
+  direct.extra_m = 0;
+  direct.rel_amp = 1;
+  direct.fading_hz = 0;
+  ch.paths.clear();
+  ch.paths.push_back(direct);
+  for (const auto& e : ovr_[ch.prn].echoes) {
+    Path p;
+    p.extra_m = e.extra_m;
+    p.rel_amp = std::pow(10.0, e.rel_db / 20.0);
+    p.fading_hz = e.fading_hz;
+    ch.paths.push_back(p);
+  }
+}
+
+void Synthesizer::add_interference(float* out, size_t n) {
+  if (interferers_.empty()) return;
+  const double dt = 1.0 / cfg_.sample_rate;
+  for (auto& j : interferers_) {
+    const float a = static_cast<float>(j.amplitude);
+    double ph = j.phase, t = j.t;
+    for (size_t i = 0; i < n; ++i) {
+      const int idx = static_cast<int>(ph * kLutSize) & (kLutSize - 1);
+      out[2 * i] += a * sin_lut_[(idx + kLutSize / 4) & (kLutSize - 1)];
+      out[2 * i + 1] += a * sin_lut_[idx];
+      double f = j.center_hz;
+      if (j.chirp) {
+        f += j.bandwidth_hz * (t / j.period_s - 0.5);
+        t += dt;
+        if (t >= j.period_s) t -= j.period_s;
+      }
+      ph += f * dt;
+      ph -= std::floor(ph);
+    }
+    j.phase = ph;
+    j.t = t;
+  }
 }
 
 void Synthesizer::start_block() {
@@ -244,10 +312,10 @@ void Synthesizer::start_block() {
       const double t_sv_ms = ((cfg_.start.sow + r0) - ch.obs.pseudorange / kSpeedOfLight) * 1000.0;
       const long long ms = static_cast<long long>(std::floor(t_sv_ms));
       const long long in_frame = ms - floor_div(ms, 30000) * 30000;
-      if (ch.subframe_index >= 0 && in_frame < 20) {
+      if (ch.paths[0].subframe_index >= 0 && in_frame < 20) {
         ch.eph = best;
         ch.nav = std::make_unique<NavMessageEncoder>(*best, nav_.iono_utc);
-        ch.subframe_index = -1;
+        for (auto& p : ch.paths) p.subframe_index = -1;
       }
     }
 
@@ -256,16 +324,19 @@ void Synthesizer::start_block() {
     const double prdot = (o1.pseudorange - o0.pseudorange) / T;
     const double crdot = (o1.carrier_range - o0.carrier_range) / T;
 
-    // Satellite clock time of the signal arriving at receiver time r0, relative to week0.
-    const double t_sv_ms = ((cfg_.start.sow + r0) - o0.pseudorange / kSpeedOfLight) * 1000.0;
-    ch.ms_count = static_cast<long long>(std::floor(t_sv_ms));
-    ch.code_phase = (t_sv_ms - static_cast<double>(ch.ms_count)) * kCaCodeLength;
-    ch.code_step = kCaChipRate * (1.0 - prdot / kSpeedOfLight) / cfg_.sample_rate;
+    for (auto& p : ch.paths) {
+      // Satellite clock time of the signal arriving at receiver time r0, relative to week0.
+      const double pr = o0.pseudorange + p.extra_m;
+      const double t_sv_ms = ((cfg_.start.sow + r0) - pr / kSpeedOfLight) * 1000.0;
+      p.ms_count = static_cast<long long>(std::floor(t_sv_ms));
+      p.code_phase = (t_sv_ms - static_cast<double>(p.ms_count)) * kCaCodeLength;
+      p.code_step = kCaChipRate * (1.0 - prdot / kSpeedOfLight) / cfg_.sample_rate;
 
-    double ph = -o0.carrier_range / kL1Wavelength;
-    ph -= std::floor(ph);
-    ch.carr_phase = ph;
-    ch.carr_step = -crdot / kL1Wavelength / cfg_.sample_rate;
+      double ph = -(o0.carrier_range + p.extra_m) / kL1Wavelength + p.fading_hz * r0;
+      ph -= std::floor(ph);
+      p.carr_phase = ph;
+      p.carr_step = (-crdot / kL1Wavelength + p.fading_hz) / cfg_.sample_rate;
+    }
     ch.obs = o0;
     ch.doppler = -crdot / kL1Wavelength;
   }
@@ -297,30 +368,32 @@ void Synthesizer::start_block() {
 }
 
 void Synthesizer::render(Channel& ch, float* out, size_t todo) {
-  long long sfi = floor_div(ch.ms_count, 6000);
-  if (sfi != ch.subframe_index) load_subframe(ch, sfi);
-  int bit = ch.bits[static_cast<size_t>((ch.ms_count - sfi * 6000) / 20)];
-  double cp = ch.code_phase, ph = ch.carr_phase;
-  const double cstep = ch.code_step, pstep = ch.carr_step;
-  const float amp = static_cast<float>(ch.amplitude);
-  for (size_t i = 0; i < todo; ++i) {
-    const float v = amp * static_cast<float>(bit * ch.code[static_cast<int>(cp)]);
-    const int idx = static_cast<int>(ph * kLutSize) & (kLutSize - 1);
-    out[2 * i] += v * sin_lut_[(idx + kLutSize / 4) & (kLutSize - 1)];  // cos
-    out[2 * i + 1] += v * sin_lut_[idx];
-    cp += cstep;
-    if (cp >= kCaCodeLength) {
-      cp -= kCaCodeLength;
-      ++ch.ms_count;
-      sfi = floor_div(ch.ms_count, 6000);
-      if (sfi != ch.subframe_index) load_subframe(ch, sfi);
-      bit = ch.bits[static_cast<size_t>((ch.ms_count - sfi * 6000) / 20)];
+  for (auto& p : ch.paths) {
+    long long sfi = floor_div(p.ms_count, 6000);
+    if (sfi != p.subframe_index) load_subframe(ch, p, sfi);
+    int bit = p.bits[static_cast<size_t>((p.ms_count - sfi * 6000) / 20)];
+    double cp = p.code_phase, ph = p.carr_phase;
+    const double cstep = p.code_step, pstep = p.carr_step;
+    const float amp = static_cast<float>(ch.amplitude * p.rel_amp);
+    for (size_t i = 0; i < todo; ++i) {
+      const float v = amp * static_cast<float>(bit * ch.code[static_cast<int>(cp)]);
+      const int idx = static_cast<int>(ph * kLutSize) & (kLutSize - 1);
+      out[2 * i] += v * sin_lut_[(idx + kLutSize / 4) & (kLutSize - 1)];  // cos
+      out[2 * i + 1] += v * sin_lut_[idx];
+      cp += cstep;
+      if (cp >= kCaCodeLength) {
+        cp -= kCaCodeLength;
+        ++p.ms_count;
+        sfi = floor_div(p.ms_count, 6000);
+        if (sfi != p.subframe_index) load_subframe(ch, p, sfi);
+        bit = p.bits[static_cast<size_t>((p.ms_count - sfi * 6000) / 20)];
+      }
+      ph += pstep;
+      ph -= std::floor(ph);
     }
-    ph += pstep;
-    ph -= std::floor(ph);
+    p.code_phase = cp;
+    p.carr_phase = ph;
   }
-  ch.code_phase = cp;
-  ch.carr_phase = ph;
 }
 
 size_t Synthesizer::generate(float* iq, size_t n) {
@@ -347,6 +420,7 @@ size_t Synthesizer::generate(float* iq, size_t n) {
     } else {
       std::fill(out, out + 2 * todo, 0.0f);
     }
+    add_interference(out, todo);
     const int nthreads = std::max(1, std::min<int>(cfg_.threads, static_cast<int>(ch_.size())));
     if (nthreads == 1) {
       for (auto& ch : ch_) render(ch, out, todo);

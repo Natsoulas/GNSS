@@ -93,13 +93,11 @@ class Synthesizer {
   uint64_t total_samples() const { return total_samples_; }
 
  private:
-  struct Channel {
-    int prn;
-    const Ephemeris* eph;
-    std::unique_ptr<NavMessageEncoder> nav;
-    std::array<int8_t, 1023> code;  // +/-1
-    double amplitude = 0;
-    double cn0 = 0;
+  // One propagation path of a satellite signal: the direct path, or an echo.
+  struct Path {
+    double extra_m = 0;       // extra range vs. the direct path
+    double rel_amp = 1;       // amplitude relative to the direct path
+    double fading_hz = 0;     // extra carrier frequency (relative motion of the reflector)
     long long subframe_index = -1;
     std::array<int8_t, 300> bits{};
     long long ms_count = 0;   // integer ms of satellite time relative to week0
@@ -107,9 +105,29 @@ class Synthesizer {
     double code_step = 0;     // chips per sample
     double carr_phase = 0;    // cycles [0, 1)
     double carr_step = 0;     // cycles per sample
+  };
+  struct Channel {
+    int prn;
+    const Ephemeris* eph;
+    std::unique_ptr<NavMessageEncoder> nav;
+    std::array<int8_t, 1023> code;  // +/-1
+    double amplitude = 0;
+    double cn0 = 0;
+    std::vector<Path> paths;  // paths[0] is the direct signal
     Observation obs;          // at the current block start (receiver clock included)
     double doppler = 0;
   };
+  struct Echo {
+    double extra_m, rel_db, fading_hz;
+  };
+  struct Interferer {
+    bool chirp = false;
+    double center_hz = 0, bandwidth_hz = 0, period_s = 1, amplitude = 0;
+    double phase = 0;   // cycles
+    double t = 0;       // seconds into the sweep
+  };
+  void rebuild_paths(Channel& ch);
+  void add_interference(float* out, size_t n);
 
   double rx_clock(double rx_time) const;
   GpsTime true_time(double rx_time) const;
@@ -117,7 +135,7 @@ class Synthesizer {
   void update_channels(double rx_time);
   void set_power(Channel& ch, double el_deg);
   void start_block();
-  void load_subframe(Channel& ch, long long subframe_index);
+  void load_subframe(Channel& ch, Path& p, long long subframe_index);
   void render(Channel& ch, float* out, size_t n);
 
   struct SatOverride {
@@ -126,6 +144,7 @@ class Synthesizer {
     double offset_m = 0;
     double rate_mps = 0;
     double t_ref = 0;  // receiver time at which offset_m applies
+    std::vector<Echo> echoes;
   };
   void apply(const Command& cmd, double rx_time);
   double range_offset(int prn, double rx_time) const;
@@ -137,6 +156,7 @@ class Synthesizer {
   std::vector<Command> pending_;
   std::vector<std::pair<double, Command>> scheduled_;  // sorted by time
   TruthEpoch snapshot_;
+  std::vector<Interferer> interferers_;
   int week0_ = 0;
   std::vector<Channel> ch_;
   TruthEpoch current_;

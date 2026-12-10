@@ -130,6 +130,33 @@ status               # satellites, az/el, pseudorange, Doppler, C/N0
 help
 ```
 
+### Impairments
+
+Satellites can get multipath echoes, and the band can get interference. These work as live
+commands or as scenario events:
+
+```
+multipath <prn|all> <extra_m> <rel_dB> [fading_hz]   # echo: extra path length, relative level,
+                                                     #   and slow carrier rotation (fading)
+multipath <prn|all> off
+cw <offset_hz> <J/N_dB>                              # continuous-wave jammer
+chirp <center_hz> <bandwidth_hz> <period_s> <J/N_dB> # swept jammer (like a cheap PPD)
+interference off
+```
+
+J/N is the interferer power relative to the simulated noise over the full sample bandwidth. See
+`scenarios/multipath-urban.ini` and `scenarios/jamming-ramp.ini`. Here's what GNSS-SDR did on
+70 s runs:
+
+| Scenario | Losses of lock | Result |
+|---|---|---|
+| Clean | 1 | 0.07 m mean horizontal error, 2.6 m RMS |
+| `multipath all 60 -6 0.05` | 0 | 0.18 m mean, 3.3 m RMS |
+| `cw 1000 15` | 18 | no fix |
+
+A single in-phase echo can cancel most of a satellite's power (for example, `multipath all 100
+-3` with no fading). That's real multipath behavior, not a bug.
+
 The port only listens on 127.0.0.1. Commands take effect at the next 10 ms block of *generated*
 signal. In real-time mode the generator runs up to about 0.25 s ahead of the output, so that's
 the latency you'll see.

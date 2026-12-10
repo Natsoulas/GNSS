@@ -49,7 +49,7 @@ add_executable(homesim-gen apps/homesim_gen.cpp)
 target_link_libraries(homesim-gen PRIVATE homesim)
 
 enable_testing()
-add_executable(homesim-tests tests/test_main.cpp tests/test_core.cpp tests/test_trajectory.cpp tests/test_sink.cpp tests/test_control.cpp)
+add_executable(homesim-tests tests/test_main.cpp tests/test_core.cpp tests/test_trajectory.cpp tests/test_sink.cpp tests/test_control.cpp tests/test_impairments.cpp)
 target_link_libraries(homesim-tests PRIVATE homesim)
 target_compile_definitions(homesim-tests PRIVATE HOMESIM_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 add_test(NAME homesim-tests COMMAND homesim-tests)
